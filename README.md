@@ -1,0 +1,61 @@
+# WA Bot Admin
+
+Panel admin untuk bot WhatsApp berbasis **Baileys 7.3.1**, **React (Vite)**, dan **SQLite** (`node:sqlite` bawaan Node.js — tanpa build native).
+
+## Fitur
+
+- **Login admin** — sesi berbasis cookie
+- **Dashboard** — ringkasan koneksi, command, dan pesan masuk
+- **Koneksi WhatsApp** — QR code / pairing code, status real-time via WebSocket, auto-reconnect, auto-connect saat server hidup
+- **Manajer Balasan (QnA)** — keyword → balasan, prioritas urutan (bisa diatur ↑↓), pencocokan *contains* huruf kecil, balasan default (fallback), input massal, simulator uji, toggle aktif/nonaktif, **Ekspor/Impor** backup JSON (gabung atau ganti semua)
+- **Log pesan** — riwayat pesan masuk + jawaban bot
+- **Tema gelap/terang** — default mengikuti sistem, bisa diubah manual
+
+## Prasyarat
+
+- **Node.js ≥ 24** (memakai modul `node:sqlite` bawaan)
+
+## Cara Menjalankan
+
+```bash
+npm install
+npm run dev
+```
+
+- Client: http://localhost:5173
+- API/WS: http://localhost:3001
+- Login default: **admin / admin** (segera ganti)
+
+Buka halaman **Koneksi** → pindai QR dari aplikasi WhatsApp (Perangkat Tertaut).
+
+## Build Produksi
+
+```bash
+npm run build   # build client ke client/dist
+npm run start   # jalankan server (port 3001, menyajikan client/dist)
+```
+
+## Struktur
+
+```
+wabot/
+├── server/          # Express + WebSocket + Baileys + SQLite
+│   ├── index.js     # server HTTP/WS + auto-connect saat boot
+│   ├── routes.js    # API REST (auth, commands, conn, logs)
+│   ├── baileys.js   # manajer koneksi WhatsApp
+│   ├── db.js        # skema SQLite + helper
+│   └── auth.js      # login & sesi admin
+└── client/          # React + Vite
+    └── src/pages/   # Dashboard, Connection, Commands, Logs, Login
+```
+
+## Data & Backup
+
+- Database (`wabot.db`) dan sesi WhatsApp (`auth.db`) ada di `server/data/` — **tidak ikut ke versi kontrol**
+- Folder data bisa dialihkan lewat env `WABOT_DATA_DIR`
+- Backup: tombol **Ekspor** di Manajer Balasan → file JSON (commands + fallback); kembalikan lewat **Impor**
+
+## Keamanan
+
+- Ganti password default `admin/admin` setelah deploy
+- Ses WhatsApp dan database tidak boleh dibagikan ke publik
