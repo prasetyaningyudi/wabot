@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "node index.js --dev",
-    "start": "node index.js"
+    "start": "node index.js",
+    "reset-password": "node reset-password.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.3.1",

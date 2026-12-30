@@ -85,6 +85,24 @@ wabot/
 - Folder data bisa dialihkan lewat env `WABOT_DATA_DIR`
 - Backup: tombol **Ekspor** di Manajer Balasan → file JSON (commands + fallback); kembalikan lewat **Impor**
 
+## Lupa Password
+
+Kalau password admin lupa, reset lewat terminal (server boleh tetap jalan):
+
+```bash
+# lokal
+node server/reset-password.js
+# via npm
+npm run reset-password -w server
+# Docker / ZimaOS
+docker exec -it wabot node server/reset-password.js
+```
+
+- Mode interaktif: ketik password baru 2× (input tidak tampil saat diketik)
+- Cepat: `node server/reset-password.js "password-baru"` atau `NEW_PASSWORD=xxx node server/reset-password.js`
+- **Semua sesi login otomatis terhapus** — semua perangkat wajib login ulang dengan password baru
+- Ganti password proaktif bisa lewat panel: tombol 🔑 di sidebar (butuh password lama)
+
 ## Keamanan
 
 - Ganti password default `admin/admin` setelah deploy
