@@ -10,7 +10,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import db, { getSetting, dataDir } from './db.js';
+import db, { getSetting, dataDir, mediaDir } from './db.js';
 import { parseKeywords } from './keywords.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -99,16 +99,84 @@ function extractText(msg) {
   );
 }
 
+// Cache nama grup untuk {chat}
+const groupNameCache = new Map(); // jid -> { name, ts }
+
+async function getChatName(jid, fallback) {
+  if (!jid.endsWith('@g.us')) return fallback;
+  const cached = groupNameCache.get(jid);
+  if (cached && Date.now() - cached.ts < 5 * 60_000) return cached.name;
+  if (!sock) return fallback;
+  try {
+    const meta = await sock.groupMetadata(jid);
+    if (meta?.subject) {
+      groupNameCache.set(jid, { name: meta.subject, ts: Date.now() });
+      return meta.subject;
+    }
+  } catch {}
+  return fallback;
+}
+
+// Render variabel di balasan QnA: {nama} {waktu} {chat} {pesan}
+export function renderTemplate(text, ctx) {
+  const map = {
+    nama: ctx.nama ?? '',
+    waktu: ctx.waktu ?? '',
+    chat: ctx.chat ?? '',
+    pesan: ctx.pesan ?? '',
+  };
+  return String(text).replace(/\{(\w+)\}/g, (m, key) =>
+    Object.prototype.hasOwnProperty.call(map, key) ? map[key] : m
+  );
+}
+
+function buildTemplateCtx(msg, sender, chatDisplay, text) {
+  const now = new Date().toLocaleString('id-ID', {
+    weekday: 'long',
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return {
+    nama: msg.pushName || sender,
+    waktu: now,
+    chat: chatDisplay,
+    pesan: text || '',
+  };
+}
+
 export function findReply(text) {
   const lower = text.toLowerCase();
   const rows = db
-    .prepare('SELECT id, keyword, response FROM commands WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')
+    .prepare(
+      'SELECT id, keyword, response, match_mode, media_type, media_name, media_file FROM commands WHERE is_active = 1 ORDER BY sort_order ASC, id ASC'
+    )
     .all();
   for (const row of rows) {
     const kws = parseKeywords(row.keyword);
-    if (kws.some((kw) => lower.includes(kw.toLowerCase()))) return row;
+    if (kws.some((kw) => matchKeyword(lower, kw.toLowerCase(), row.match_mode))) return row;
   }
   return null;
+}
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function matchKeyword(lowerText, kw, mode) {
+  switch (mode) {
+    case 'exact':
+      return lowerText === kw;
+    case 'word':
+      return new RegExp(`\\b${escapeRegex(kw)}\\b`).test(lowerText);
+    case 'prefix':
+      return lowerText.startsWith(kw);
+    case 'contains':
+    default:
+      return lowerText.includes(kw);
+  }
 }
 
 async function handleMessage(msg) {
@@ -144,18 +212,43 @@ async function handleMessage(msg) {
     ).run('incoming', sender, body, matched ? matched.id : null, Date.now());
   }
 
-  const reply = matched ? matched.response : getSetting('fallback_response');
-  if (reply && sock) {
+  let reply = null;
+  if (matched) {
+    const chatName = await getChatName(jid, chatDisplay);
+    reply = renderTemplate(matched.response, buildTemplateCtx(msg, sender, chatName, text));
+  } else {
+    reply = getSetting('fallback_response');
+  }
+
+  const mediaFile = matched?.media_file ? path.join(mediaDir, matched.media_file) : null;
+  const hasMedia = mediaFile && fs.existsSync(mediaFile);
+  if ((reply || hasMedia) && sock) {
     const senderKey = isGroup ? msg.key.participant : jid;
     if (isOnCooldown(senderKey)) return;
     try {
-      await sock.sendMessage(jid, { text: reply });
+      if (hasMedia) {
+        const buf = fs.readFileSync(mediaFile);
+        if (matched.media_type === 'image') {
+          await sock.sendMessage(jid, { image: buf, caption: reply || undefined });
+        } else {
+          await sock.sendMessage(jid, {
+            document: buf,
+            fileName: matched.media_name || 'file',
+            caption: reply || undefined,
+          });
+        }
+      } else {
+        await sock.sendMessage(jid, { text: reply });
+      }
       lastReplyAt.set(senderKey, Date.now());
-      rememberAutoReply(jid, reply);
+      const logBody = hasMedia
+        ? `[media: ${matched.media_name || 'file'}]${reply ? ` ${reply}` : ''}`
+        : reply;
+      rememberAutoReply(jid, logBody);
       if (shouldLog) {
         db.prepare(
           'INSERT INTO message_logs (direction, sender, body, matched_command_id, created_at) VALUES (?, ?, ?, ?, ?)'
-        ).run('outgoing', chatDisplay, reply, matched ? matched.id : null, Date.now());
+        ).run('outgoing', chatDisplay, logBody, matched ? matched.id : null, Date.now());
       }
     } catch (err) {
       console.error('Gagal kirim balasan:', err.message);

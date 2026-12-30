@@ -27,6 +27,10 @@ db.exec(`
     response TEXT NOT NULL,
     is_active INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    match_mode TEXT NOT NULL DEFAULT 'contains',
+    media_type TEXT,
+    media_name TEXT,
+    media_file TEXT,
     created_at INTEGER NOT NULL
   );
   CREATE TABLE IF NOT EXISTS message_logs (
@@ -69,6 +73,20 @@ if (!commandCols.some((c) => c.name === 'sort_order')) {
   db.exec('ALTER TABLE commands ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
   db.exec('UPDATE commands SET sort_order = id');
 }
+// Migrasi: mode pencocokan per QnA (contains | exact | word | prefix)
+if (!commandCols.some((c) => c.name === 'match_mode')) {
+  db.exec("ALTER TABLE commands ADD COLUMN match_mode TEXT NOT NULL DEFAULT 'contains'");
+}
+// Migrasi: balasan media (gambar/dokumen)
+if (!commandCols.some((c) => c.name === 'media_type')) {
+  db.exec('ALTER TABLE commands ADD COLUMN media_type TEXT');
+  db.exec('ALTER TABLE commands ADD COLUMN media_name TEXT');
+  db.exec('ALTER TABLE commands ADD COLUMN media_file TEXT');
+}
+
+// Folder media balasan QnA
+export const mediaDir = path.join(dataDir, 'media');
+fs.mkdirSync(mediaDir, { recursive: true });
 
 export function getSetting(key) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);

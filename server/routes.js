@@ -1,5 +1,7 @@
 import { Router } from 'express';
-import db, { getSetting, setSetting, hashPassword, verifyPassword } from './db.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import db, { getSetting, setSetting, hashPassword, verifyPassword, mediaDir } from './db.js';
 import {
   createSession,
   destroySession,
@@ -92,7 +94,52 @@ router.post('/connection/disconnect', requireAuth, async (req, res) => {
 });
 
 // ---------- Commands ----------
-const CMD_COLS = 'id, keyword, response, is_active, sort_order, created_at';
+const CMD_COLS =
+  'id, keyword, response, is_active, sort_order, match_mode, media_type, media_name, created_at';
+const MATCH_MODES = ['contains', 'exact', 'word', 'prefix'];
+const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // 20MB hasil decode
+
+const MEDIA_MIME_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'application/pdf': 'pdf',
+  'application/msword': 'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+};
+
+// Simpan media base64 → file di mediaDir. Return { type, name, file } atau null (media kosong).
+// Throw Error dengan pesan user-friendly jika validasi gagal.
+function saveMedia(media, commandId) {
+  if (!media || !media.dataUrl) return null;
+  const m = /^data:([\w./+-]+);base64,(.+)$/s.exec(String(media.dataUrl));
+  if (!m || !MEDIA_MIME_EXT[m[1]]) {
+    throw new Error('Format media tidak didukung (gambar/jpeg/png/gif/webp atau pdf/doc/docx/xls/xlsx)');
+  }
+  const mime = m[1];
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length === 0) throw new Error('File media kosong');
+  if (buf.length > MEDIA_MAX_BYTES) throw new Error('File media maksimal 20MB');
+  const ext = MEDIA_MIME_EXT[mime];
+  const original = String(media.name || `media.${ext}`).replace(/[^\w.\- ]+/g, '_');
+  const file = `${commandId}_${Date.now()}.${ext}`;
+  fs.writeFileSync(path.join(mediaDir, file), buf);
+  return {
+    type: mime.startsWith('image/') ? 'image' : 'document',
+    name: original.slice(0, 120) || `file.${ext}`,
+    file,
+  };
+}
+
+function removeMediaFile(file) {
+  if (!file) return;
+  try {
+    fs.rmSync(path.join(mediaDir, file), { force: true });
+  } catch {}
+}
 
 router.get('/commands', requireAuth, (req, res) => {
   const rows = db
@@ -101,11 +148,32 @@ router.get('/commands', requireAuth, (req, res) => {
   res.json(rows);
 });
 
+router.get('/commands/:id/media', requireAuth, (req, res) => {
+  const row = db.prepare('SELECT media_file, media_name, media_type FROM commands WHERE id = ?').get(Number(req.params.id));
+  if (!row?.media_file) return res.status(404).json({ error: 'Media tidak ditemukan' });
+  const file = path.join(mediaDir, row.media_file);
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'File media hilang' });
+  const ext = path.extname(row.media_file).slice(1);
+  const mime =
+    row.media_type === 'image'
+      ? `image/${ext === 'jpg' ? 'jpeg' : ext}`
+      : ext === 'pdf'
+        ? 'application/pdf'
+        : 'application/octet-stream';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(row.media_name || 'media')}"`);
+  fs.createReadStream(file).pipe(res);
+});
+
 router.post('/commands', requireAuth, (req, res) => {
-  const { keyword, response, is_active = 1 } = req.body || {};
+  const { keyword, response = '', is_active = 1, match_mode = 'contains', media } = req.body || {};
   const normKeyword = normalizeKeyword(keyword);
-  if (!normKeyword || !response?.trim()) {
-    return res.status(400).json({ error: 'Keyword dan respon wajib diisi' });
+  const normResponse = String(response);
+  if (!normKeyword || (!normResponse.trim() && !media)) {
+    return res.status(400).json({ error: 'Keyword dan balasan (teks atau media) wajib diisi' });
+  }
+  if (!MATCH_MODES.includes(match_mode)) {
+    return res.status(400).json({ error: 'Mode pencocokan tidak valid' });
   }
   const dup = findDuplicateKeyword(normKeyword);
   if (dup) {
@@ -115,12 +183,26 @@ router.post('/commands', requireAuth, (req, res) => {
     (db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM commands').get().m || 0) + 1;
   const info = db
     .prepare(
-      'INSERT INTO commands (keyword, response, is_active, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
+      `INSERT INTO commands (keyword, response, is_active, sort_order, match_mode, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
     )
-    .run(normKeyword, response, is_active ? 1 : 0, nextOrder, Date.now());
-  res.status(201).json(
-    db.prepare(`SELECT ${CMD_COLS} FROM commands WHERE id = ?`).get(info.lastInsertRowid)
-  );
+    .run(normKeyword, normResponse, is_active ? 1 : 0, nextOrder, match_mode, Date.now());
+  const id = Number(info.lastInsertRowid);
+  try {
+    const saved = saveMedia(media, id);
+    if (saved) {
+      db.prepare('UPDATE commands SET media_type = ?, media_name = ?, media_file = ? WHERE id = ?').run(
+        saved.type,
+        saved.name,
+        saved.file,
+        id
+      );
+    }
+  } catch (err) {
+    db.prepare('DELETE FROM commands WHERE id = ?').run(id);
+    return res.status(400).json({ error: err.message });
+  }
+  res.status(201).json(db.prepare(`SELECT ${CMD_COLS} FROM commands WHERE id = ?`).get(id));
 });
 
 router.post('/commands/bulk', requireAuth, (req, res) => {
@@ -150,20 +232,32 @@ router.post('/commands/bulk', requireAuth, (req, res) => {
       return;
     }
     kws.forEach((k) => seen.add(k.toLowerCase()));
-    toInsert.push({ keyword, response, is_active: item.is_active === 0 || item.is_active === false ? 0 : 1 });
+    toInsert.push({
+      keyword,
+      response,
+      is_active: item.is_active === 0 || item.is_active === false ? 0 : 1,
+      match_mode: MATCH_MODES.includes(item.match_mode) ? item.match_mode : 'contains',
+    });
   });
 
   let order =
     (db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM commands').get().m || 0);
   const insert = db.prepare(
-    'INSERT INTO commands (keyword, response, is_active, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
+    'INSERT INTO commands (keyword, response, is_active, sort_order, match_mode, created_at) VALUES (?, ?, ?, ?, ?, ?)'
   );
   const created = [];
   db.exec('BEGIN');
   try {
     for (const item of toInsert) {
       order += 1;
-      const info = insert.run(item.keyword, item.response, item.is_active, order, Date.now());
+      const info = insert.run(
+        item.keyword,
+        item.response,
+        item.is_active,
+        order,
+        item.match_mode,
+        Date.now()
+      );
       created.push(db.prepare(`SELECT ${CMD_COLS} FROM commands WHERE id = ?`).get(info.lastInsertRowid));
     }
     db.exec('COMMIT');
@@ -196,28 +290,59 @@ router.put('/commands/:id', requireAuth, (req, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM commands WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Command tidak ditemukan' });
-  const { keyword = existing.keyword, response = existing.response, is_active = existing.is_active } =
-    req.body || {};
+  const {
+    keyword = existing.keyword,
+    response = existing.response,
+    is_active = existing.is_active,
+    match_mode = existing.match_mode,
+    media, // { dataUrl, name } ganti media | null hapus media | undefined tidak diubah
+  } = req.body || {};
   const normKeyword = normalizeKeyword(keyword);
-  if (!normKeyword || !response?.trim()) {
-    return res.status(400).json({ error: 'Keyword dan respon wajib diisi' });
+  const normResponse = String(response);
+  const willHaveMedia = media === null ? false : media ? true : !!existing.media_file;
+  if (!normKeyword || (!normResponse.trim() && !willHaveMedia)) {
+    return res.status(400).json({ error: 'Keyword dan balasan (teks atau media) wajib diisi' });
+  }
+  if (!MATCH_MODES.includes(match_mode)) {
+    return res.status(400).json({ error: 'Mode pencocokan tidak valid' });
   }
   const dup = findDuplicateKeyword(normKeyword, id);
   if (dup) {
     return res.status(400).json({ error: `Keyword "${dup}" sudah ada` });
   }
-  db.prepare('UPDATE commands SET keyword = ?, response = ?, is_active = ? WHERE id = ?').run(
-    normKeyword,
-    response,
-    is_active ? 1 : 0,
-    id
-  );
+
+  let newMedia = null;
+  if (media) {
+    try {
+      newMedia = saveMedia(media, id);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  }
+
+  db.prepare(
+    'UPDATE commands SET keyword = ?, response = ?, is_active = ?, match_mode = ? WHERE id = ?'
+  ).run(normKeyword, normResponse, is_active ? 1 : 0, match_mode, id);
+
+  if (media === null) {
+    removeMediaFile(existing.media_file);
+    db.prepare(
+      'UPDATE commands SET media_type = NULL, media_name = NULL, media_file = NULL WHERE id = ?'
+    ).run(id);
+  } else if (newMedia) {
+    removeMediaFile(existing.media_file);
+    db.prepare(
+      'UPDATE commands SET media_type = ?, media_name = ?, media_file = ? WHERE id = ?'
+    ).run(newMedia.type, newMedia.name, newMedia.file, id);
+  }
   res.json(db.prepare(`SELECT ${CMD_COLS} FROM commands WHERE id = ?`).get(id));
 });
 
 router.delete('/commands/:id', requireAuth, (req, res) => {
+  const existing = db.prepare('SELECT media_file FROM commands WHERE id = ?').get(Number(req.params.id));
   const info = db.prepare('DELETE FROM commands WHERE id = ?').run(Number(req.params.id));
   if (info.changes === 0) return res.status(404).json({ error: 'Command tidak ditemukan' });
+  removeMediaFile(existing?.media_file);
   res.json({ ok: true });
 });
 

@@ -7,7 +7,7 @@ Panel admin untuk bot WhatsApp berbasis **Baileys 7.3.1**, **React (Vite)**, dan
 - **Login admin** — sesi berbasis cookie, **ganti password** dari panel (sesi lain otomatis tercabut)
 - **Dashboard** — ringkasan koneksi, command, dan pesan masuk
 - **Koneksi WhatsApp** — QR code / pairing code, status real-time via WebSocket, auto-reconnect, auto-connect saat server hidup
-- **Manajer Balasan (QnA)** — keyword → balasan, keyword multi dipisah koma (mis. `menu, daftar menu`), prioritas urutan (bisa diatur ↑↓), pencocokan *contains* huruf kecil, balasan default (fallback), **cooldown anti-spam per pengirim** (default 5 detik, bisa diatur), input massal, simulator uji, toggle aktif/nonaktif, **Ekspor/Impor** backup JSON (gabung atau ganti semua)
+- **Manajer Balasan (QnA)** — keyword → balasan, keyword multi dipisah koma (mis. `menu, daftar menu`), mode pencocokan per QnA (contains/exact/word/prefix), prioritas urutan (bisa diatur ↑↓), variabel balasan `{nama}` `{waktu}` `{chat}` `{pesan}`, balasan media (gambar/dokumen, upload base64 maks 20MB), balasan default (fallback), **cooldown anti-spam per pengirim** (default 5 detik, bisa diatur), input massal, simulator uji, toggle aktif/nonaktif, **Ekspor/Impor** backup JSON (gabung atau ganti semua; media tidak ikut ekspor)
 - **Log pesan** — riwayat pesan masuk + jawaban bot
 - **Tema gelap/terang** — default mengikuti sistem, bisa diubah manual
 

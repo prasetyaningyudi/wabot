@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api.js';
 
-const emptyForm = { keyword: '', response: '' };
+const emptyForm = { keyword: '', response: '', match_mode: 'contains' };
+
+const MATCH_MODES = [
+  { value: 'contains', label: 'Mengandung (contains)', hint: 'Pesan mengandung keyword di mana pun' },
+  { value: 'exact', label: 'Persis (exact)', hint: 'Pesan sama persis dengan keyword' },
+  { value: 'word', label: 'Kata utuh (word)', hint: 'Keyword harus jadi kata utuh (bukan bagian kata)' },
+  { value: 'prefix', label: 'Di awal (prefix)', hint: 'Keyword harus di awal pesan' },
+];
 
 // Pisah keyword berdempetan koma → array (trim + buang kosong)
 function parseKeywords(str) {
@@ -10,6 +17,45 @@ function parseKeywords(str) {
     .map((s) => s.trim())
     .filter(Boolean);
 }
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Cerminan matchKeyword server (baileys.js)
+function matchKeyword(lowerText, kw, mode) {
+  switch (mode) {
+    case 'exact':
+      return lowerText === kw;
+    case 'word':
+      return new RegExp(`\\b${escapeRegex(kw)}\\b`).test(lowerText);
+    case 'prefix':
+      return lowerText.startsWith(kw);
+    default:
+      return lowerText.includes(kw);
+  }
+}
+
+// Cerminan renderTemplate server — konteks dummy untuk simulator
+function renderTemplate(text, ctx) {
+  return String(text).replace(/\{(\w+)\}/g, (m, key) =>
+    Object.prototype.hasOwnProperty.call(ctx, key) ? ctx[key] : m
+  );
+}
+
+const SIM_CTX = {
+  nama: 'Budi',
+  waktu: new Date().toLocaleString('id-ID', {
+    weekday: 'long',
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }),
+  chat: 'Grup Contoh',
+  pesan: '',
+};
 
 function Modal({ title, onClose, children }) {
   return (
@@ -54,6 +100,12 @@ export default function Commands() {
 
   const [cooldown, setCooldown] = useState('5');
   const [cooldownBusy, setCooldownBusy] = useState(false);
+
+  // Media form: dataUrl baru (null = tidak ada perubahan), hapusMedia = flag hapus
+  const [mediaData, setMediaData] = useState(null); // { dataUrl, name } | null
+  const [mediaExisting, setMediaExisting] = useState(null); // { type, name } dari server
+  const [removeMedia, setRemoveMedia] = useState(false);
+  const [mediaBusy, setMediaBusy] = useState(false);
 
   const load = async () => {
     try {
@@ -103,24 +155,71 @@ export default function Commands() {
     const text = testText.trim().toLowerCase();
     if (!text) return null;
     const hit = rows.find(
-      (r) => r.is_active && text && parseKeywords(r.keyword).some((kw) => text.includes(kw.toLowerCase()))
+      (r) =>
+        r.is_active &&
+        parseKeywords(r.keyword).some((kw) => matchKeyword(text, kw.toLowerCase(), r.match_mode))
     );
-    return hit ? { type: 'match', row: hit } : { type: 'fallback' };
+    if (!hit) return { type: 'fallback' };
+    const ctx = { ...SIM_CTX, pesan: testText };
+    const rendered = renderTemplate(hit.response, ctx);
+    const hasMedia = !!hit.media_type;
+    return { type: 'match', row: hit, rendered, hasMedia };
   }, [testText, rows]);
+
+  const resetMedia = () => {
+    setMediaData(null);
+    setMediaExisting(null);
+    setRemoveMedia(false);
+  };
 
   const openAdd = () => {
     setForm(emptyForm);
     setEditingId(null);
     setFormError('');
+    resetMedia();
     setModal({ type: 'form' });
   };
 
   const openEdit = (row) => {
-    setForm({ keyword: row.keyword, response: row.response });
+    setForm({
+      keyword: row.keyword,
+      response: row.response,
+      match_mode: row.match_mode || 'contains',
+    });
     setEditingId(row.id);
     setFormError('');
+    setMediaData(null);
+    setRemoveMedia(false);
+    setMediaExisting(
+      row.media_type ? { type: row.media_type, name: row.media_name, id: row.id } : null
+    );
     setModal({ type: 'form' });
   };
+
+  const onPickMedia = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      setFormError('File maksimal 15MB.');
+      return;
+    }
+    setMediaBusy(true);
+    setFormError('');
+    const reader = new FileReader();
+    reader.onload = () => {
+      setMediaData({ dataUrl: reader.result, name: file.name });
+      setRemoveMedia(false);
+      setMediaBusy(false);
+    };
+    reader.onerror = () => {
+      setFormError('Gagal membaca file.');
+      setMediaBusy(false);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const clearPickedMedia = () => setMediaData(null);
 
   const save = async (e) => {
     e.preventDefault();
@@ -129,8 +228,9 @@ export default function Commands() {
       .map((s) => s.trim())
       .filter(Boolean)
       .join(', ');
-    if (!keyword || !form.response.trim()) {
-      setFormError('Keyword dan balasan wajib diisi.');
+    const willHaveMedia = removeMedia ? false : mediaData ? true : !!mediaExisting;
+    if (!keyword || (!form.response.trim() && !willHaveMedia)) {
+      setFormError('Keyword dan balasan (teks atau media) wajib diisi.');
       return;
     }
     const newKws = parseKeywords(keyword).map((k) => k.toLowerCase());
@@ -149,11 +249,15 @@ export default function Commands() {
     setBusy(true);
     setFormError('');
     try {
+      const payload = { ...form, keyword };
       if (editingId) {
-        await api.put(`/commands/${editingId}`, { ...form, keyword });
+        if (removeMedia) payload.media = null;
+        else if (mediaData) payload.media = mediaData;
+        await api.put(`/commands/${editingId}`, payload);
         flash('Command diperbarui.');
       } else {
-        await api.post('/commands', { ...form, keyword });
+        if (mediaData) payload.media = mediaData;
+        await api.post('/commands', payload);
         flash('Command ditambahkan.');
       }
       setModal(null);
@@ -272,6 +376,7 @@ export default function Commands() {
         keyword: r.keyword,
         response: r.response,
         is_active: r.is_active,
+        match_mode: r.match_mode || 'contains',
       })),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -323,6 +428,9 @@ export default function Commands() {
           keyword: parseKeywords(c.keyword).join(', '),
           response: String(c.response),
           is_active: c.is_active === 0 || c.is_active === false ? 0 : 1,
+          match_mode: ['contains', 'exact', 'word', 'prefix'].includes(c.match_mode)
+            ? c.match_mode
+            : 'contains',
         }));
       if (clean.length === 0 && !data.fallback) throw new Error('File tidak berisi command/fallback');
       setImportData({ commands: clean, fallback: String(data.fallback || '') });
@@ -392,8 +500,11 @@ export default function Commands() {
     <div>
       <h1>Manajer Balasan</h1>
       <p className="hint">
-        Pesan yang <strong>mengandung</strong> salah satu keyword (boleh banyak, dipisah koma) akan
-        dibalas otomatis. Urutan menentukan match pertama — atur dengan tombol ↑↓.
+        Pesan yang <strong>cocok</strong> dengan salah satu keyword (boleh banyak, dipisah koma)
+        dibalas otomatis — mode pencocokan bisa dipilih per QnA. Balasan boleh memakai variabel{' '}
+        <code>{'{nama}'}</code> <code>{'{waktu}'}</code> <code>{'{chat}'}</code>{' '}
+        <code>{'{pesan}'}</code> dan menyertakan media. Urutan menentukan match pertama — atur
+        dengan tombol ↑↓.
       </p>
 
       {error && <div className="alert">{error}</div>}
@@ -445,8 +556,18 @@ export default function Commands() {
               <>
                 <div className="sim-meta">
                   Match: <code>{matchTest.row.keyword}</code>
+                  {matchTest.row.match_mode && matchTest.row.match_mode !== 'contains' && (
+                    <span className="warn-tag"> {matchTest.row.match_mode}</span>
+                  )}
                 </div>
-                <div className="sim-bubble">{matchTest.row.response}</div>
+                {matchTest.rendered ? (
+                  <div className="sim-bubble">{matchTest.rendered}</div>
+                ) : (
+                  <div className="sim-bubble muted">(balasan kosong)</div>
+                )}
+                {matchTest.hasMedia && (
+                  <div className="sim-meta">📎 {matchTest.row.media_name || 'media menyertai balasan'}</div>
+                )}
               </>
             ) : (
               <>
@@ -486,6 +607,16 @@ export default function Commands() {
                           <code>{kw}</code>
                         </span>
                       ))}
+                      {r.match_mode && r.match_mode !== 'contains' && (
+                        <span className="warn-tag" title={`Mode pencocokan: ${r.match_mode}`}>
+                          {r.match_mode}
+                        </span>
+                      )}
+                      {r.media_type && (
+                        <span title={r.media_name || 'Ada media'}>
+                          {r.media_type === 'image' ? '🖼' : '📄'}
+                        </span>
+                      )}
                       {!r.is_active && <span className="muted"> nonaktif</span>}
                     </div>
                     <div className="qna-response">{r.response}</div>
@@ -579,18 +710,78 @@ export default function Commands() {
                 autoFocus
               />
             </label>
+            <label>
+              Mode pencocokan
+              <select
+                value={form.match_mode}
+                onChange={(e) => setForm({ ...form, match_mode: e.target.value })}
+              >
+                {MATCH_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <p className="hint">
-              Pesan yang mengandung salah satu keyword akan dibalas dengan balasan ini.
+              {MATCH_MODES.find((m) => m.value === form.match_mode)?.hint}
             </p>
             <label>
-              Balasan (boleh multi-baris)
+              Balasan teks (boleh kosong jika ada media)
               <textarea
                 value={form.response}
                 onChange={(e) => setForm({ ...form, response: e.target.value })}
-                placeholder={'Halo! Ini daftar layanan:\n1. ...\n2. ...'}
+                placeholder={'Halo {nama}! Ini daftar layanan:\n1. ...\n2. ...'}
                 rows={5}
               />
             </label>
+            <p className="hint">
+              Variabel: <code>{'{nama}'}</code> <code>{'{waktu}'}</code> <code>{'{chat}'}</code>{' '}
+              <code>{'{pesan}'}</code> — diisi otomatis saat balasan dikirim.
+            </p>
+
+            <label>
+              Media pendukung (opsional — gambar atau dokumen, maks 15MB)
+              <input type="file" accept="image/*,.pdf,.doc,.docx,.xls,.xlsx" onChange={onPickMedia} disabled={mediaBusy} />
+            </label>
+            {mediaBusy && <p className="hint">Membaca file...</p>}
+            {mediaData && (
+              <div className="import-preview">
+                <strong>File baru:</strong> {mediaData.name}
+                <div className="form-actions">
+                  <button type="button" className="btn small" onClick={clearPickedMedia}>
+                    Batalkan file ini
+                  </button>
+                </div>
+              </div>
+            )}
+            {!mediaData && mediaExisting && !removeMedia && (
+              <div className="import-preview">
+                <strong>Media saat ini:</strong> {mediaExisting.name}
+                <div className="form-actions">
+                  <a
+                    className="btn small"
+                    href={`/api/commands/${mediaExisting.id}/media`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Lihat
+                  </a>
+                  <button type="button" className="btn small danger" onClick={() => setRemoveMedia(true)}>
+                    Hapus media
+                  </button>
+                </div>
+              </div>
+            )}
+            {removeMedia && (
+              <div className="alert">
+                Media akan dihapus saat disimpan.{' '}
+                <button type="button" className="btn-link" onClick={() => setRemoveMedia(false)}>
+                  batal
+                </button>
+              </div>
+            )}
+
             {formError && <div className="alert">{formError}</div>}
             <div className="form-actions">
               <button className="btn primary" disabled={busy}>
