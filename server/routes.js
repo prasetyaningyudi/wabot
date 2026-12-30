@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import db, { getSetting, setSetting, verifyPassword } from './db.js';
+import db, { getSetting, setSetting, hashPassword, verifyPassword } from './db.js';
 import {
   createSession,
   destroySession,
@@ -10,6 +10,7 @@ import {
   requireAuth,
 } from './auth.js';
 import { connect, disconnect, getStatus } from './baileys.js';
+import { parseKeywords, normalizeKeyword, findDuplicateKeyword } from './keywords.js';
 
 const router = Router();
 
@@ -40,6 +41,31 @@ router.get('/auth/me', (req, res) => {
   res.json(user);
 });
 
+router.post('/auth/change-password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ error: 'Password lama dan baru wajib diisi' });
+  }
+  if (String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'Password baru minimal 6 karakter' });
+  }
+  const admin = db.prepare('SELECT * FROM admin LIMIT 1').get();
+  if (!admin || !verifyPassword(String(currentPassword), admin.password_hash)) {
+    return res.status(401).json({ error: 'Password lama salah' });
+  }
+  if (String(currentPassword) === String(newPassword)) {
+    return res.status(400).json({ error: 'Password baru harus beda dari password lama' });
+  }
+  db.prepare('UPDATE admin SET password_hash = ? WHERE id = ?').run(
+    hashPassword(String(newPassword)),
+    admin.id
+  );
+  // Cabut sesi lain — hanya sesi aktif request ini yang bertahan
+  const token = getTokenFromReq(req);
+  db.prepare('DELETE FROM sessions WHERE token != ?').run(token);
+  res.json({ ok: true });
+});
+
 // ---------- Connection ----------
 function connPayload() {
   return { ...getStatus(), enabled: getSetting('bot_enabled') !== '0' };
@@ -68,12 +94,6 @@ router.post('/connection/disconnect', requireAuth, async (req, res) => {
 // ---------- Commands ----------
 const CMD_COLS = 'id, keyword, response, is_active, sort_order, created_at';
 
-function findDuplicate(keyword, excludeId = null) {
-  const rows = db.prepare('SELECT id, keyword FROM commands').all();
-  const lower = keyword.trim().toLowerCase();
-  return rows.some((r) => r.id !== excludeId && r.keyword.toLowerCase() === lower);
-}
-
 router.get('/commands', requireAuth, (req, res) => {
   const rows = db
     .prepare(`SELECT ${CMD_COLS} FROM commands ORDER BY sort_order ASC, id ASC`)
@@ -83,11 +103,13 @@ router.get('/commands', requireAuth, (req, res) => {
 
 router.post('/commands', requireAuth, (req, res) => {
   const { keyword, response, is_active = 1 } = req.body || {};
-  if (!keyword?.trim() || !response?.trim()) {
+  const normKeyword = normalizeKeyword(keyword);
+  if (!normKeyword || !response?.trim()) {
     return res.status(400).json({ error: 'Keyword dan respon wajib diisi' });
   }
-  if (findDuplicate(keyword)) {
-    return res.status(400).json({ error: `Keyword "${keyword.trim()}" sudah ada` });
+  const dup = findDuplicateKeyword(normKeyword);
+  if (dup) {
+    return res.status(400).json({ error: `Keyword "${dup}" sudah ada` });
   }
   const nextOrder =
     (db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM commands').get().m || 0) + 1;
@@ -95,7 +117,7 @@ router.post('/commands', requireAuth, (req, res) => {
     .prepare(
       'INSERT INTO commands (keyword, response, is_active, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
     )
-    .run(keyword.trim(), response, is_active ? 1 : 0, nextOrder, Date.now());
+    .run(normKeyword, response, is_active ? 1 : 0, nextOrder, Date.now());
   res.status(201).json(
     db.prepare(`SELECT ${CMD_COLS} FROM commands WHERE id = ?`).get(info.lastInsertRowid)
   );
@@ -112,19 +134,22 @@ router.post('/commands/bulk', requireAuth, (req, res) => {
   const skipped = [];
 
   items.forEach((item, i) => {
-    const keyword = String(item?.keyword ?? '').trim();
+    const keyword = normalizeKeyword(item?.keyword);
     const response = String(item?.response ?? '').trim();
     const line = i + 1;
     if (!keyword || !response) {
       skipped.push({ line, keyword: keyword || '(kosong)', reason: 'Keyword/balasan kosong' });
       return;
     }
-    const lower = keyword.toLowerCase();
-    if (seen.has(lower) || findDuplicate(keyword)) {
-      skipped.push({ line, keyword, reason: 'Duplikat' });
+    const kws = parseKeywords(keyword);
+    const dupKw = kws.find(
+      (k) => seen.has(k.toLowerCase()) || findDuplicateKeyword(k)
+    );
+    if (dupKw) {
+      skipped.push({ line, keyword, reason: `Duplikat: "${dupKw}"` });
       return;
     }
-    seen.add(lower);
+    kws.forEach((k) => seen.add(k.toLowerCase()));
     toInsert.push({ keyword, response, is_active: item.is_active === 0 || item.is_active === false ? 0 : 1 });
   });
 
@@ -173,14 +198,16 @@ router.put('/commands/:id', requireAuth, (req, res) => {
   if (!existing) return res.status(404).json({ error: 'Command tidak ditemukan' });
   const { keyword = existing.keyword, response = existing.response, is_active = existing.is_active } =
     req.body || {};
-  if (!keyword?.trim() || !response?.trim()) {
+  const normKeyword = normalizeKeyword(keyword);
+  if (!normKeyword || !response?.trim()) {
     return res.status(400).json({ error: 'Keyword dan respon wajib diisi' });
   }
-  if (findDuplicate(keyword, id)) {
-    return res.status(400).json({ error: `Keyword "${keyword.trim()}" sudah ada` });
+  const dup = findDuplicateKeyword(normKeyword, id);
+  if (dup) {
+    return res.status(400).json({ error: `Keyword "${dup}" sudah ada` });
   }
   db.prepare('UPDATE commands SET keyword = ?, response = ?, is_active = ? WHERE id = ?').run(
-    keyword.trim(),
+    normKeyword,
     response,
     is_active ? 1 : 0,
     id
@@ -206,6 +233,40 @@ router.put('/fallback', requireAuth, (req, res) => {
 });
 
 // ---------- Logs ----------
+const LOG_MODES = ['all', 'matched', 'off'];
+
+router.get('/log-mode', requireAuth, (req, res) => {
+  res.json({ mode: getSetting('log_mode') || 'all' });
+});
+
+router.put('/log-mode', requireAuth, (req, res) => {
+  const { mode } = req.body || {};
+  if (!LOG_MODES.includes(mode)) {
+    return res.status(400).json({ error: 'Mode tidak valid' });
+  }
+  setSetting('log_mode', mode);
+  res.json({ mode });
+});
+
+// ---------- Cooldown balasan ----------
+router.get('/cooldown', requireAuth, (req, res) => {
+  res.json({ seconds: Number(getSetting('reply_cooldown') ?? 5) });
+});
+
+router.put('/cooldown', requireAuth, (req, res) => {
+  const seconds = Number(req.body?.seconds);
+  if (!Number.isInteger(seconds) || seconds < 0 || seconds > 3600) {
+    return res.status(400).json({ error: 'Cooldown harus bilangan bulat 0–3600 detik' });
+  }
+  setSetting('reply_cooldown', String(seconds));
+  res.json({ seconds });
+});
+
+router.delete('/logs', requireAuth, (req, res) => {
+  const info = db.prepare('DELETE FROM message_logs').run();
+  res.json({ deleted: Number(info.changes) || 0 });
+});
+
 router.get('/logs', requireAuth, (req, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));

@@ -3,6 +3,14 @@ import { api } from '../api.js';
 
 const emptyForm = { keyword: '', response: '' };
 
+// Pisah keyword berdempetan koma → array (trim + buang kosong)
+function parseKeywords(str) {
+  return String(str ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function Modal({ title, onClose, children }) {
   return (
     <div className="modal-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -44,11 +52,19 @@ export default function Commands() {
 
   const [testText, setTestText] = useState('');
 
+  const [cooldown, setCooldown] = useState('5');
+  const [cooldownBusy, setCooldownBusy] = useState(false);
+
   const load = async () => {
     try {
-      const [cmds, fb] = await Promise.all([api.get('/commands'), api.get('/fallback')]);
+      const [cmds, fb, cd] = await Promise.all([
+        api.get('/commands'),
+        api.get('/fallback'),
+        api.get('/cooldown'),
+      ]);
       setRows(cmds);
       setFallback(fb.response);
+      setCooldown(String(cd.seconds));
     } catch (e) {
       setError(e.message);
     }
@@ -86,7 +102,9 @@ export default function Commands() {
   const matchTest = useMemo(() => {
     const text = testText.trim().toLowerCase();
     if (!text) return null;
-    const hit = rows.find((r) => r.is_active && r.keyword && text.includes(r.keyword.toLowerCase()));
+    const hit = rows.find(
+      (r) => r.is_active && text && parseKeywords(r.keyword).some((kw) => text.includes(kw.toLowerCase()))
+    );
     return hit ? { type: 'match', row: hit } : { type: 'fallback' };
   }, [testText, rows]);
 
@@ -106,16 +124,26 @@ export default function Commands() {
 
   const save = async (e) => {
     e.preventDefault();
-    const keyword = form.keyword.trim();
+    const keyword = form.keyword
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(', ');
     if (!keyword || !form.response.trim()) {
       setFormError('Keyword dan balasan wajib diisi.');
       return;
     }
-    const dup = rows.some(
-      (r) => r.id !== editingId && r.keyword.toLowerCase() === keyword.toLowerCase()
+    const newKws = parseKeywords(keyword).map((k) => k.toLowerCase());
+    const dupRow = rows.find(
+      (r) =>
+        r.id !== editingId &&
+        parseKeywords(r.keyword).some((ek) => newKws.includes(ek.toLowerCase()))
     );
-    if (dup) {
-      setFormError(`Keyword "${keyword}" sudah dipakai. Pilih kata lain.`);
+    if (dupRow) {
+      const dupKw = newKws.find((k) =>
+        parseKeywords(dupRow.keyword).some((ek) => ek.toLowerCase() === k)
+      );
+      setFormError(`Keyword "${dupKw}" sudah dipakai. Pilih kata lain.`);
       return;
     }
     setBusy(true);
@@ -184,14 +212,20 @@ export default function Commands() {
     let dup = 0;
     for (const line of lines) {
       const [kw, ...rest] = line.split('|');
-      const keyword = (kw || '').trim();
+      const kws = parseKeywords(kw);
       const response = rest.join('|').trim();
-      if (!keyword || !response) continue;
-      const lower = keyword.toLowerCase();
-      if (seen.has(lower) || rows.some((r) => r.keyword.toLowerCase() === lower)) {
+      if (kws.length === 0 || !response) continue;
+      const hasDup = kws.some((k) => {
+        const lower = k.toLowerCase();
+        if (seen.has(lower)) return true;
+        if (rows.some((r) => parseKeywords(r.keyword).some((ek) => ek.toLowerCase() === lower)))
+          return true;
+        return false;
+      });
+      if (hasDup) {
         dup += 1;
       } else {
-        seen.add(lower);
+        kws.forEach((k) => seen.add(k.toLowerCase()));
         valid += 1;
       }
     }
@@ -205,7 +239,7 @@ export default function Commands() {
       .filter(Boolean)
       .map((line) => {
         const [kw, ...rest] = line.split('|');
-        return { keyword: (kw || '').trim(), response: rest.join('|').trim() };
+        return { keyword: parseKeywords(kw).join(', '), response: rest.join('|').trim() };
       });
     if (items.length === 0) {
       setBulkError('Tidak ada baris untuk disimpan.');
@@ -257,10 +291,17 @@ export default function Commands() {
     let baru = 0;
     let dup = 0;
     for (const c of items) {
-      const lower = String(c.keyword).toLowerCase();
-      if (seen.has(lower) || rows.some((r) => r.keyword.toLowerCase() === lower)) dup += 1;
+      const kws = parseKeywords(c.keyword);
+      const hasDup = kws.some((k) => {
+        const lower = k.toLowerCase();
+        if (seen.has(lower)) return true;
+        if (rows.some((r) => parseKeywords(r.keyword).some((ek) => ek.toLowerCase() === lower)))
+          return true;
+        return false;
+      });
+      if (hasDup) dup += 1;
       else {
-        seen.add(lower);
+        kws.forEach((k) => seen.add(k.toLowerCase()));
         baru += 1;
       }
     }
@@ -279,7 +320,7 @@ export default function Commands() {
       const clean = data.commands
         .filter((c) => c && String(c.keyword ?? '').trim() && String(c.response ?? '').trim())
         .map((c) => ({
-          keyword: String(c.keyword).trim(),
+          keyword: parseKeywords(c.keyword).join(', '),
           response: String(c.response),
           is_active: c.is_active === 0 || c.is_active === false ? 0 : 1,
         }));
@@ -327,14 +368,32 @@ export default function Commands() {
     }
   };
 
+  const saveCooldown = async () => {
+    const seconds = Number(cooldown);
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 3600) {
+      fail('Cooldown harus bilangan bulat 0–3600 detik.');
+      return;
+    }
+    setCooldownBusy(true);
+    try {
+      await api.put('/cooldown', { seconds });
+      setCooldown(String(seconds));
+      flash('Cooldown disimpan.');
+    } catch (e) {
+      fail(e.message);
+    } finally {
+      setCooldownBusy(false);
+    }
+  };
+
   const activeCount = rows.filter((r) => r.is_active).length;
 
   return (
     <div>
       <h1>Manajer Balasan</h1>
       <p className="hint">
-        Pesan yang <strong>mengandung</strong> keyword akan dibalas otomatis. Urutan menentukan
-        match pertama — atur dengan tombol ↑↓.
+        Pesan yang <strong>mengandung</strong> salah satu keyword (boleh banyak, dipisah koma) akan
+        dibalas otomatis. Urutan menentukan match pertama — atur dengan tombol ↑↓.
       </p>
 
       {error && <div className="alert">{error}</div>}
@@ -421,7 +480,12 @@ export default function Commands() {
                   </label>
                   <div className="qna-body">
                     <div className="qna-keyword">
-                      <code>{r.keyword}</code>
+                      {parseKeywords(r.keyword).map((kw, i) => (
+                        <span key={kw}>
+                          {i > 0 && ', '}
+                          <code>{kw}</code>
+                        </span>
+                      ))}
                       {!r.is_active && <span className="muted"> nonaktif</span>}
                     </div>
                     <div className="qna-response">{r.response}</div>
@@ -480,18 +544,44 @@ export default function Commands() {
         </div>
       </div>
 
+      <div className="card">
+        <h2>Cooldown Balasan</h2>
+        <p className="hint">
+          Jeda minimum (detik) sebelum pengirim yang sama menerima balasan berikutnya — berlaku untuk
+          match maupun balasan default. Pesan yang diblok tetap tercatat di log.
+        </p>
+        <div className="toolbar">
+          <input
+            type="number"
+            min={0}
+            max={3600}
+            value={cooldown}
+            onChange={(e) => setCooldown(e.target.value)}
+            style={{ maxWidth: 140 }}
+          />
+          <span className="count-badge">{cooldown === '0' ? 'nonaktif' : `${cooldown} detik`}</span>
+          <div className="toolbar-spacer" />
+          <button className="btn primary" disabled={cooldownBusy} onClick={saveCooldown}>
+            {cooldownBusy ? 'Menyimpan...' : 'Simpan Cooldown'}
+          </button>
+        </div>
+      </div>
+
       {modal?.type === 'form' && (
         <Modal title={editingId ? 'Edit QnA' : 'Tambah QnA'} onClose={() => setModal(null)}>
           <form onSubmit={save}>
             <label>
-              Keyword (pemicu)
+              Keyword (pemicu, pisahkan dengan koma)
               <input
                 value={form.keyword}
                 onChange={(e) => setForm({ ...form, keyword: e.target.value })}
-                placeholder="mis. menu"
+                placeholder="mis. menu, daftar menu, lihat menu"
                 autoFocus
               />
             </label>
+            <p className="hint">
+              Pesan yang mengandung salah satu keyword akan dibalas dengan balasan ini.
+            </p>
             <label>
               Balasan (boleh multi-baris)
               <textarea
@@ -517,7 +607,8 @@ export default function Commands() {
       {modal?.type === 'bulk' && (
         <Modal title="Input Massal QnA" onClose={() => setModal(null)}>
           <p className="hint">
-            Satu baris satu QnA, format: <code>keyword|balasan</code>. Balasan boleh mengandung
+            Satu baris satu QnA, format: <code>keyword|balasan</code>. Keyword multi boleh dipisah
+            koma: <code>menu, daftar menu|balasan</code>. Balasan boleh mengandung
             <code> | </code> lain.
           </p>
           <textarea

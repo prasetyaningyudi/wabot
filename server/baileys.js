@@ -11,6 +11,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import db, { getSetting, dataDir } from './db.js';
+import { parseKeywords } from './keywords.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const authDbPath = path.join(dataDir, 'auth.db');
@@ -28,6 +29,22 @@ let shouldReconnect = false;
 let authHandle = null;
 
 const recentAutoReplies = [];
+
+// Cooldown balasan per pengirim (anti-spam)
+const lastReplyAt = new Map();
+
+function isOnCooldown(senderKey) {
+  const cooldownSec = Number(getSetting('reply_cooldown') ?? 5);
+  if (cooldownSec <= 0) return false;
+  const last = lastReplyAt.get(senderKey);
+  if (!last) return false;
+  const elapsed = Date.now() - last;
+  if (elapsed >= cooldownSec * 1000) {
+    lastReplyAt.delete(senderKey);
+    return false;
+  }
+  return true;
+}
 
 function rememberAutoReply(jid, text) {
   recentAutoReplies.push({ jid, text, ts: Date.now() });
@@ -88,7 +105,8 @@ export function findReply(text) {
     .prepare('SELECT id, keyword, response FROM commands WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')
     .all();
   for (const row of rows) {
-    if (lower.includes(row.keyword.toLowerCase())) return row;
+    const kws = parseKeywords(row.keyword);
+    if (kws.some((kw) => lower.includes(kw.toLowerCase()))) return row;
   }
   return null;
 }
@@ -101,8 +119,10 @@ async function handleMessage(msg) {
   const text = extractText(msg);
   const body = text || '[media/pesan non-teks]';
   const chatDisplay = displayJid(jid, msg.key.remoteJidAlt);
+  const logMode = getSetting('log_mode') || 'all';
 
   if (msg.key.fromMe) {
+    if (logMode !== 'all') return;
     if (isRecentAutoReply(jid, text || body)) return;
     db.prepare(
       'INSERT INTO message_logs (direction, sender, body, matched_command_id, created_at) VALUES (?, ?, ?, ?, ?)'
@@ -116,19 +136,27 @@ async function handleMessage(msg) {
     isGroup ? msg.key.participantAlt : msg.key.remoteJidAlt
   );
   const matched = text ? findReply(text) : null;
+  const shouldLog = logMode === 'all' || (logMode === 'matched' && !!matched);
 
-  db.prepare(
-    'INSERT INTO message_logs (direction, sender, body, matched_command_id, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run('incoming', sender, body, matched ? matched.id : null, Date.now());
+  if (shouldLog) {
+    db.prepare(
+      'INSERT INTO message_logs (direction, sender, body, matched_command_id, created_at) VALUES (?, ?, ?, ?, ?)'
+    ).run('incoming', sender, body, matched ? matched.id : null, Date.now());
+  }
 
   const reply = matched ? matched.response : getSetting('fallback_response');
   if (reply && sock) {
+    const senderKey = isGroup ? msg.key.participant : jid;
+    if (isOnCooldown(senderKey)) return;
     try {
       await sock.sendMessage(jid, { text: reply });
+      lastReplyAt.set(senderKey, Date.now());
       rememberAutoReply(jid, reply);
-      db.prepare(
-        'INSERT INTO message_logs (direction, sender, body, matched_command_id, created_at) VALUES (?, ?, ?, ?, ?)'
-      ).run('outgoing', chatDisplay, reply, matched ? matched.id : null, Date.now());
+      if (shouldLog) {
+        db.prepare(
+          'INSERT INTO message_logs (direction, sender, body, matched_command_id, created_at) VALUES (?, ?, ?, ?, ?)'
+        ).run('outgoing', chatDisplay, reply, matched ? matched.id : null, Date.now());
+      }
     } catch (err) {
       console.error('Gagal kirim balasan:', err.message);
     }

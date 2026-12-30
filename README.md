@@ -4,10 +4,10 @@ Panel admin untuk bot WhatsApp berbasis **Baileys 7.3.1**, **React (Vite)**, dan
 
 ## Fitur
 
-- **Login admin** — sesi berbasis cookie
+- **Login admin** — sesi berbasis cookie, **ganti password** dari panel (sesi lain otomatis tercabut)
 - **Dashboard** — ringkasan koneksi, command, dan pesan masuk
 - **Koneksi WhatsApp** — QR code / pairing code, status real-time via WebSocket, auto-reconnect, auto-connect saat server hidup
-- **Manajer Balasan (QnA)** — keyword → balasan, prioritas urutan (bisa diatur ↑↓), pencocokan *contains* huruf kecil, balasan default (fallback), input massal, simulator uji, toggle aktif/nonaktif, **Ekspor/Impor** backup JSON (gabung atau ganti semua)
+- **Manajer Balasan (QnA)** — keyword → balasan, keyword multi dipisah koma (mis. `menu, daftar menu`), prioritas urutan (bisa diatur ↑↓), pencocokan *contains* huruf kecil, balasan default (fallback), **cooldown anti-spam per pengirim** (default 5 detik, bisa diatur), input massal, simulator uji, toggle aktif/nonaktif, **Ekspor/Impor** backup JSON (gabung atau ganti semua)
 - **Log pesan** — riwayat pesan masuk + jawaban bot
 - **Tema gelap/terang** — default mengikuti sistem, bisa diubah manual
 
@@ -22,8 +22,7 @@ npm install
 npm run dev
 ```
 
-- Client: http://localhost:5173
-- API/WS: http://localhost:3001
+- Buka **http://localhost:3600** (dari perangkat lain: `http://<IP-PC>:3600`)
 - Login default: **admin / admin** (segera ganti)
 
 Buka halaman **Koneksi** → pindai QR dari aplikasi WhatsApp (Perangkat Tertaut).
@@ -32,7 +31,7 @@ Buka halaman **Koneksi** → pindai QR dari aplikasi WhatsApp (Perangkat Tertaut
 
 ```bash
 npm run build   # build client ke client/dist
-npm run start   # jalankan server (port 3001, menyajikan client/dist)
+npm run start   # jalankan server (port 3600, menyajikan client/dist)
 ```
 
 ## Struktur
