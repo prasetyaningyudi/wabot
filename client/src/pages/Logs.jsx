@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 
 const fmt = (ts) =>
@@ -10,6 +10,11 @@ const fmt = (ts) =>
     minute: '2-digit',
   });
 
+const MODE_HINT = {
+  matched: 'Mode: hanya pesan yang kena command yang dicatat.',
+  off: 'Mode: log dinonaktifkan — pesan baru tidak dicatat.',
+};
+
 export default function Logs() {
   const [data, setData] = useState({ rows: [], total: 0, page: 1, limit: 20 });
   const [page, setPage] = useState(1);
@@ -17,6 +22,13 @@ export default function Logs() {
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [refresh, setRefresh] = useState(0);
+
+  const [mode, setMode] = useState('all');
+  const [busy, setBusy] = useState(false);
+  const [deleteArmed, setDeleteArmed] = useState(false);
+  const armTimer = useRef(null);
 
   useEffect(() => {
     const params = new URLSearchParams({ page: String(page), limit: '20' });
@@ -26,7 +38,47 @@ export default function Logs() {
       .get(`/logs?${params}`)
       .then(setData)
       .catch((e) => setError(e.message));
-  }, [page, direction, query]);
+    api
+      .get('/log-mode')
+      .then((r) => setMode(r.mode))
+      .catch(() => {});
+  }, [page, direction, query, refresh]);
+
+  useEffect(() => () => clearTimeout(armTimer.current), []);
+
+  const changeMode = async (value) => {
+    setMode(value);
+    setError('');
+    try {
+      await api.put('/log-mode', { mode: value });
+    } catch (e) {
+      setError(e.message);
+      api.get('/log-mode').then((r) => setMode(r.mode)).catch(() => {});
+    }
+  };
+
+  const armDelete = () => {
+    setDeleteArmed(true);
+    clearTimeout(armTimer.current);
+    armTimer.current = setTimeout(() => setDeleteArmed(false), 5000);
+  };
+
+  const doDelete = async () => {
+    clearTimeout(armTimer.current);
+    setDeleteArmed(false);
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.del('/logs');
+      setNotice(`${res.deleted} log dihapus.`);
+      setPage(1);
+      setRefresh((r) => r + 1);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const totalPages = Math.max(1, Math.ceil(data.total / data.limit));
 
@@ -34,6 +86,7 @@ export default function Logs() {
     <div>
       <h1>Log Pesan</h1>
       {error && <div className="alert">{error}</div>}
+      {notice && <div className="success">{notice}</div>}
       <div className="card">
         <div className="filters">
           <input
@@ -58,6 +111,11 @@ export default function Logs() {
             <option value="incoming">Masuk</option>
             <option value="outgoing">Keluar</option>
           </select>
+          <select value={mode} onChange={(e) => changeMode(e.target.value)} title="Mode pencatatan log">
+            <option value="all">Semua pesan</option>
+            <option value="matched">Hanya yang dijawab</option>
+            <option value="off">Nonaktif (tidak catat)</option>
+          </select>
           <button
             className="btn"
             onClick={() => {
@@ -67,7 +125,16 @@ export default function Logs() {
           >
             Cari
           </button>
+          <div className="toolbar-spacer" />
+          <button
+            className={`btn danger${deleteArmed ? ' armed' : ''}`}
+            disabled={busy || data.total === 0}
+            onClick={() => (deleteArmed ? doDelete() : armDelete())}
+          >
+            {busy ? 'Menghapus...' : deleteArmed ? `Ya, hapus ${data.total} log?` : 'Hapus Log'}
+          </button>
         </div>
+        {mode !== 'all' && <p className="hint">{MODE_HINT[mode]}</p>}
 
         {data.rows.length === 0 ? (
           <p className="empty">Belum ada pesan tercatat.</p>

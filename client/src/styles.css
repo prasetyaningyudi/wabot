@@ -336,6 +336,11 @@ textarea {
   color: var(--danger);
 }
 
+.btn.danger.armed {
+  background: var(--danger);
+  color: #fff;
+}
+
 .btn.small {
   padding: 0.35rem 0.7rem;
   font-size: 0.82rem;

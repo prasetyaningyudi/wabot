@@ -1,6 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieParser from 'cookie-parser';
@@ -67,9 +68,25 @@ wss.on('connection', (ws) => {
   ws.on('error', () => clients.delete(ws));
 });
 
-const PORT = process.env.PORT || 3001;
+// Mode dev (npm run dev → --dev): backend di 3601 karena UI Vite memakai 3600.
+// Mode prod: 3600 (sajikan UI + API + WS). Env PORT tetap dihormati.
+const PORT = process.env.PORT || (process.argv.includes('--dev') ? 3601 : 3600);
+
+function lanAddresses() {
+  const nets = os.networkInterfaces();
+  const out = [];
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family === 'IPv4' && !net.internal) out.push(net.address);
+    }
+  }
+  return out;
+}
+
 server.listen(PORT, () => {
   console.log(`Server berjalan di http://localhost:${PORT}`);
+  const lan = lanAddresses();
+  if (lan.length) console.log(`Akses LAN: ${lan.map((ip) => `http://${ip}:${PORT}`).join(', ')}`);
   if (getSetting('bot_enabled') !== '0') {
     console.log('Auto-connect WhatsApp...');
     connect().catch((err) => console.error('Auto-connect gagal:', err.message));
