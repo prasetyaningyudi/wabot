@@ -36,19 +36,27 @@ docker compose up -d --build
 ```
 
 - Buka **http://localhost:3600**
-- Data produksi (SQLite `wabot.db`, sesi WhatsApp, media QnA) tersimpan di volume `wabot-data` → aman saat rebuild/update container
+- Data produksi (SQLite `wabot.db`, sesi WhatsApp, media QnA) tersimpan di **`server/data/`** (bind mount ke folder project) → terlihat langsung di file manager, aman saat rebuild/update container
 - Update kode: `git pull && docker compose up -d --build`
 - Lihat log: `docker compose logs -f`
-- Stop: `docker compose down` (data tetap ada di volume; hapus juga dengan `docker compose down -v` jika ingin reset total)
+- Stop: `docker compose down` (data tetap di `server/data/`)
+- Reset total: hentikan container lalu hapus isi `server/data/` (folder ini ikut `.gitignore`, tidak masuk git)
 
 Tanpa Compose:
 
 ```bash
 docker build -t wabot .
-docker run -d -p 3600:3600 -v wabot-data:/app/server/data --name wabot wabot
+docker run -d -p 3600:3600 -v $(pwd)/server/data:/app/server/data --name wabot wabot
 ```
 
-> Catatan: QR WhatsApp dipindai sekali lewat halaman Koneksi — sesi tersimpan di volume sehingga tetap login setelah container restart.
+> Catatan: QR WhatsApp dipindai sekali lewat halaman Koneksi — sesi tersimpan di `server/data/` sehingga tetap login setelah container restart.
+
+Migrasi dari setup lama (named volume `wabot-data`) — pindahkan data sekali:
+
+```bash
+docker cp wabot:/app/server/data/. ./server/data/
+docker compose down && docker compose up -d --build
+```
 
 ## Build Produksi
 
