@@ -1,0 +1,10 @@
+node_modules
+client/dist
+server/data
+server/auth
+*.log
+.git
+.gitignore
+Dockerfile
+docker-compose.yml
+.dockerignore

@@ -27,6 +27,29 @@ npm run dev
 
 Buka halaman **Koneksi** → pindai QR dari aplikasi WhatsApp (Perangkat Tertaut).
 
+## Docker (Production)
+
+Butuh Docker + Docker Compose di mesin target.
+
+```bash
+docker compose up -d --build
+```
+
+- Buka **http://localhost:3600**
+- Data produksi (SQLite `wabot.db`, sesi WhatsApp, media QnA) tersimpan di volume `wabot-data` → aman saat rebuild/update container
+- Update kode: `git pull && docker compose up -d --build`
+- Lihat log: `docker compose logs -f`
+- Stop: `docker compose down` (data tetap ada di volume; hapus juga dengan `docker compose down -v` jika ingin reset total)
+
+Tanpa Compose:
+
+```bash
+docker build -t wabot .
+docker run -d -p 3600:3600 -v wabot-data:/app/server/data --name wabot wabot
+```
+
+> Catatan: QR WhatsApp dipindai sekali lewat halaman Koneksi — sesi tersimpan di volume sehingga tetap login setelah container restart.
+
 ## Build Produksi
 
 ```bash

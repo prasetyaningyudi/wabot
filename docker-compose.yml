@@ -1,0 +1,14 @@
+services:
+  wabot:
+    build: .
+    container_name: wabot
+    ports:
+      - "3600:3600"
+    volumes:
+      - wabot-data:/app/server/data
+    environment:
+      - PORT=3600
+    restart: unless-stopped
+
+volumes:
+  wabot-data:
